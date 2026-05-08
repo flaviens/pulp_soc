@@ -86,16 +86,16 @@ module soc_event_generator #(
   logic [7:0] r_timer_sel_hi;
   logic [7:0] r_timer_sel_lo;
 
-  logic [EVNT_WIDTH-1:0] s_event_data ;
-  logic                  s_event_valid;
-  logic                  s_event_ready;
-
   logic [EVNT_NUM-1:0] s_err   ;
   logic  [      255:0] r_err   ;
-  logic [EVNT_NUM-1:0] s_req   ;
-  logic [EVNT_NUM-1:0] s_ack   ;
   logic [EVNT_NUM-1:0] s_events;
-  logic [EVNT_NUM-1:0] s_grant ;
+
+  // Per-consumer queues, errors, requests, and grants. Each consumer
+  // drains its own queue at its own pace; a non-receptive consumer
+  // cannot stall the others.
+  logic [EVNT_NUM-1:0] s_fc_err, s_cl_err, s_pr_err;
+  logic [EVNT_NUM-1:0] s_fc_req, s_cl_req, s_pr_req;
+  logic [EVNT_NUM-1:0] s_fc_grant, s_cl_grant, s_pr_grant;
 
   logic [5:0] s_apb_addr;
 
@@ -106,14 +106,6 @@ module soc_event_generator #(
   logic [EVNT_NUM-1:0] s_fc_mask;
   logic [EVNT_NUM-1:0] s_cl_mask;
   logic [EVNT_NUM-1:0] s_pr_mask;
-
-  logic s_ready_fc;
-  logic s_ready_cl;
-  logic s_ready_pr;
-
-  logic s_valid_fc;
-  logic s_valid_cl;
-  logic s_valid_pr;
 
   logic [2:0] r_ls_sync;
   logic       s_ls_rise;
@@ -132,58 +124,85 @@ module soc_event_generator #(
   assign s_cl_mask = r_cl_mask[EVNT_NUM-1:0];
   assign s_pr_mask = r_pr_mask[EVNT_NUM-1:0];
 
-  assign fc_event_data_o = s_event_data;
-  assign cl_event_data_o = s_event_data;
-  assign pr_event_data_o = s_event_data;
-
-  assign fc_event_valid_o = s_valid_fc;
-  assign cl_event_valid_o = s_valid_cl;
-  assign pr_event_valid_o = s_valid_pr;
-
-  assign s_valid_fc = |(s_grant & ~s_fc_mask);
-  assign s_valid_cl = |(s_grant & ~s_cl_mask);
-  assign s_valid_pr = |(s_grant & ~s_pr_mask);
-
-  assign s_ready_fc = s_valid_fc ? fc_event_ready_i : 1'b1;
-  assign s_ready_cl = s_valid_cl ? cl_event_ready_i : 1'b1;
-  assign s_ready_pr = s_valid_pr ? pr_event_ready_i : 1'b1;
-
-  assign s_event_ready = s_ready_fc & s_ready_cl & s_ready_pr;
-
   assign s_events = {s_ls_rise,r_apb_events,per_events_i};
-
-  assign s_ack = s_grant & {EVNT_NUM{s_event_ready}};
 
   assign timer_event_lo_o = s_events[r_timer_sel_lo];
   assign timer_event_hi_o = s_events[r_timer_sel_hi];
 
+  // Per-consumer queues. The mask gates the event at queue input; a
+  // masked-off event for consumer X simply never enters X's queue, so
+  // X's arbiter ignores it.
   generate
-    for (j=0;j<EVNT_NUM;j++) begin
-      soc_event_queue u_soc_event_queue (
-        .clk_i       ( HCLK        ),
-        .rstn_i      ( HRESETn     ),
-        .event_i     ( s_events[j] ),
-        .err_o       ( s_err[j]    ),
-        .event_o     ( s_req[j]    ),
-        .event_ack_i ( s_ack[j]    )
+    for (j=0;j<EVNT_NUM;j++) begin : gen_event_queues
+      soc_event_queue u_fc_queue (
+        .clk_i       ( HCLK                              ),
+        .rstn_i      ( HRESETn                           ),
+        .event_i     ( s_events[j] & ~s_fc_mask[j]       ),
+        .err_o       ( s_fc_err[j]                       ),
+        .event_o     ( s_fc_req[j]                       ),
+        .event_ack_i ( s_fc_grant[j] & fc_event_ready_i  )
+      );
+      soc_event_queue u_cl_queue (
+        .clk_i       ( HCLK                              ),
+        .rstn_i      ( HRESETn                           ),
+        .event_i     ( s_events[j] & ~s_cl_mask[j]       ),
+        .err_o       ( s_cl_err[j]                       ),
+        .event_o     ( s_cl_req[j]                       ),
+        .event_ack_i ( s_cl_grant[j] & cl_event_ready_i  )
+      );
+      soc_event_queue u_pr_queue (
+        .clk_i       ( HCLK                              ),
+        .rstn_i      ( HRESETn                           ),
+        .event_i     ( s_events[j] & ~s_pr_mask[j]       ),
+        .err_o       ( s_pr_err[j]                       ),
+        .event_o     ( s_pr_req[j]                       ),
+        .event_ack_i ( s_pr_grant[j] & pr_event_ready_i  )
       );
     end
   endgenerate
 
-  soc_event_arbiter #(.EVNT_NUM(EVNT_NUM)) u_arbiter (
-    .clk_i       ( HCLK          ),
-    .rstn_i      ( HRESETn       ),
-    .req_i       ( s_req         ),
-    .grant_o     ( s_grant       ),
-    .grant_ack_i ( s_event_ready ),
-    .anyGrant_o  ( s_event_valid )
+  // Aggregate err signal preserves the legacy `r_err[]` bookkeeping
+  // and the single `err_event_o` external port.
+  assign s_err = s_fc_err | s_cl_err | s_pr_err;
+
+  // One round-robin arbiter per consumer, advancing only when its own
+  // consumer asserts ready.
+  soc_event_arbiter #(.EVNT_NUM(EVNT_NUM)) u_fc_arbiter (
+    .clk_i       ( HCLK             ),
+    .rstn_i      ( HRESETn          ),
+    .req_i       ( s_fc_req         ),
+    .grant_o     ( s_fc_grant       ),
+    .grant_ack_i ( fc_event_ready_i ),
+    .anyGrant_o  ( fc_event_valid_o )
+  );
+  soc_event_arbiter #(.EVNT_NUM(EVNT_NUM)) u_cl_arbiter (
+    .clk_i       ( HCLK             ),
+    .rstn_i      ( HRESETn          ),
+    .req_i       ( s_cl_req         ),
+    .grant_o     ( s_cl_grant       ),
+    .grant_ack_i ( cl_event_ready_i ),
+    .anyGrant_o  ( cl_event_valid_o )
+  );
+  soc_event_arbiter #(.EVNT_NUM(EVNT_NUM)) u_pr_arbiter (
+    .clk_i       ( HCLK             ),
+    .rstn_i      ( HRESETn          ),
+    .req_i       ( s_pr_req         ),
+    .grant_o     ( s_pr_grant       ),
+    .grant_ack_i ( pr_event_ready_i ),
+    .anyGrant_o  ( pr_event_valid_o )
   );
 
+  // Per-consumer event_data is the index of the granted event for that
+  // consumer.
   always_comb begin : proc_data_o
-    s_event_data = 'h0;
-    for (int i=0;i<EVNT_NUM;i++)
-      if(s_grant[i])
-        s_event_data = i;
+    fc_event_data_o = '0;
+    cl_event_data_o = '0;
+    pr_event_data_o = '0;
+    for (int i=0;i<EVNT_NUM;i++) begin
+      if (s_fc_grant[i]) fc_event_data_o = i[EVNT_WIDTH-1:0];
+      if (s_cl_grant[i]) cl_event_data_o = i[EVNT_WIDTH-1:0];
+      if (s_pr_grant[i]) pr_event_data_o = i[EVNT_WIDTH-1:0];
+    end
   end
 
   always @ (posedge HCLK or negedge HRESETn)

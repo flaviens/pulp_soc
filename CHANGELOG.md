@@ -5,6 +5,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Fixed
+- `soc_event_generator`: replace combined-ready broadcast with
+  per-consumer event queues. A non-receptive consumer can no longer
+  stall the others (head-of-line block).
 
 ## [5.0.1] - 2024-05-23
 ### Fixed
